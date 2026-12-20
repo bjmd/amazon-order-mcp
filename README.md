@@ -31,7 +31,8 @@ Or create a `.env` file in the project directory.
 
 `AMAZON_DOMAIN` selects the storefront used for login and order queries. Supply a
 hostname such as `amazon.co.uk`, without `https://` or a path. A leading `www.` is
-accepted. The server requires `amazon-orders` 4.6 or later for domain-aware sessions, and doesn't yet support 5.x or later, which changed the session API.
+accepted. The server needs `amazon-orders` 4.6 or later for domain-aware sessions, and is
+kept on 4.x: 5.x is untested, and 6.0 removed `IODefault`, which the server uses.
 If the setting changes while the process is running, the next query creates a
 new session for that storefront rather than reusing the previous client.
 
