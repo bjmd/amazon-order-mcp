@@ -15,7 +15,10 @@ RUN pip install --no-cache-dir ".[browser]" && chown app:app /app
 
 # Headless Chromium for Amazon's JavaScript login challenges. The server only
 # ever launches it headless, so the smaller headless shell is enough.
-RUN playwright install --with-deps --only-shell chromium \
+# Playwright's bundled Node needs libatomic from 1.64, which the slim image lacks.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && playwright install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/*
 
 # amazon-orders keeps its cookie jar here; mount a volume to stay logged in

@@ -10,7 +10,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-browser = ["amazon-orders[browser]>=4.6.0,<4.7"]
+# Playwright pinned to the version the image is tested with.
+browser = ["amazon-orders[browser]>=4.6.0,<4.7", "playwright>=1.63,<1.64"]
 
 [project.scripts]
 amazon-order-mcp = "amazon_order_mcp:main"
