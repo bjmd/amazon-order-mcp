@@ -13,7 +13,7 @@ pip install -e .
 Or install dependencies directly:
 
 ```bash
-pip install "mcp[cli]>=1.2.0,<2" "amazon-orders>=4.6.0,<5" "python-dotenv>=1.0.0"
+pip install "mcp[cli]>=1.2.0,<2" "amazon-orders>=4.6.0,<4.7" "python-dotenv>=1.0.0"
 ```
 
 ## Configuration
@@ -31,8 +31,11 @@ Or create a `.env` file in the project directory.
 
 `AMAZON_DOMAIN` selects the storefront used for login and order queries. Supply a
 hostname such as `amazon.co.uk`, without `https://` or a path. A leading `www.` is
-accepted. The server needs `amazon-orders` 4.6 or later for domain-aware sessions, and is
-kept on 4.x: 5.x is untested, and 6.0 removed `IODefault`, which the server uses.
+accepted. The server needs `amazon-orders` 4.6 for domain-aware sessions, and is pinned
+to 4.6.x, the version it's tested with. Later versions change behaviour it relies on:
+4.7 reads any `AMAZON_<KEY>` environment variable as config (so `AMAZON_DOMAIN`
+overrides every session's domain) and sets the UK sign-in handle itself, and 6.0
+removed `IODefault`.
 If the setting changes while the process is running, the next query creates a
 new session for that storefront rather than reusing the previous client.
 
