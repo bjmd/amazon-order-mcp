@@ -3,16 +3,18 @@
 
 import os
 import json
+import importlib.util
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial, wraps
 from datetime import datetime
-from pathlib import Path
 from typing import Optional, Any
-
-# Fix asyncio nested event loop issue
-import nest_asyncio
-nest_asyncio.apply()
+from urllib.parse import urlencode
 
 from mcp.server.fastmcp import FastMCP
 from dotenv import load_dotenv
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 from amazonorders.session import AmazonSession, IODefault
 from amazonorders.orders import AmazonOrders
@@ -20,13 +22,63 @@ from amazonorders.orders import AmazonOrders
 # Load .env from current directory if it exists
 load_dotenv()
 
-# Initialize MCP server
-mcp = FastMCP(name="amazon-orders")
+# Initialize MCP server. The host must be given here rather than at run time:
+# FastMCP only skips its localhost-only Host header check for non-loopback binds.
+mcp = FastMCP(
+    name="amazon-orders",
+    host=os.environ.get("MCP_HOST", "127.0.0.1"),
+    port=int(os.environ.get("MCP_PORT", "8000")),
+    # Tools keep no per-connection state, so clients survive a server restart.
+    stateless_http=True,
+)
+
+
+@mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
+async def health(request: Request) -> PlainTextResponse:
+    """Liveness probe for the HTTP transport; does not touch Amazon."""
+    return PlainTextResponse("ok")
+
+# Keep synchronous Amazon/Playwright calls off the MCP event loop. One worker
+# also serializes access to the shared session and keeps browser thread affinity.
+_amazon_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amazon")
+
+
+def amazon_worker_tool(fn):
+    """Preserve the tool schema while running its synchronous body in a worker."""
+    @wraps(fn)
+    async def wrapped(*args, **kwargs):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_amazon_worker, partial(fn, *args, **kwargs))
+
+    return wrapped
 
 # Global session cache
 _session: Optional[AmazonSession] = None
 _orders_client: Optional[AmazonOrders] = None
 _pending_otp_request: bool = False
+_session_domain: Optional[str] = None
+
+# Storefronts supported by Amazon; extraction outside .com remains experimental.
+AMAZON_DOMAINS = frozenset({
+    "amazon.com", "amazon.co.uk", "amazon.ca", "amazon.com.au", "amazon.de",
+    "amazon.fr", "amazon.it", "amazon.es", "amazon.nl", "amazon.co.jp",
+    "amazon.in", "amazon.com.mx", "amazon.com.br", "amazon.ae", "amazon.sa",
+    "amazon.sg", "amazon.se", "amazon.pl", "amazon.com.be", "amazon.ie",
+    "amazon.co.za", "amazon.com.tr", "amazon.eg",
+})
+
+
+def get_amazon_domain() -> str:
+    """Read the configured storefront, defaulting to Amazon.com."""
+    domain = os.environ.get("AMAZON_DOMAIN", "amazon.com").strip().lower()
+    if domain.startswith("www."):
+        domain = domain[4:]
+    if domain not in AMAZON_DOMAINS:
+        raise ValueError(
+            "AMAZON_DOMAIN must be an Amazon storefront hostname, "
+            "for example amazon.com or amazon.co.uk (without a URL or path)."
+        )
+    return domain
 
 
 class OTPRequiredError(Exception):
@@ -55,12 +107,39 @@ class MCPIOHandler(IODefault):
         pass  # Suppress echo output in MCP context
 
 
+def _add_browser_auth_forms(session: AmazonSession) -> None:
+    """Let a headless browser answer Amazon's JavaScript challenges when the
+    optional [browser] extra is installed."""
+    if importlib.util.find_spec("playwright") is None:
+        return
+
+    from amazonorders.contrib.browser.playwright import (
+        PlaywrightAcicForm, PlaywrightJSAuthForm,
+    )
+
+    # A local amazon-orders config.yml may already register these.
+    registered = {type(form) for form in session.auth_forms}
+    missing = [cls(session.config) for cls in (PlaywrightAcicForm, PlaywrightJSAuthForm)
+               if cls not in registered]
+
+    # Same position amazon-orders uses for auth_forms_classes: ahead of the two
+    # trailing blocker forms, which otherwise fail the login on these pages.
+    session.auth_forms[-2:-2] = missing
+
+
 def get_orders_client(otp_code: Optional[str] = None, debug: bool = False) -> AmazonOrders:
     """Get or create an authenticated AmazonOrders client."""
-    global _session, _orders_client, _pending_otp_request
+    global _session, _orders_client, _pending_otp_request, _session_domain
 
-    if _orders_client is not None and not _pending_otp_request:
+    domain = get_amazon_domain()
+    if (_orders_client is not None and not _pending_otp_request
+            and _session_domain == domain):
         return _orders_client
+
+    # Do not reuse a client authenticated against another marketplace.
+    _orders_client = None
+    _session = None
+    _session_domain = None
 
     username = os.environ.get("AMAZON_USERNAME")
     password = os.environ.get("AMAZON_PASSWORD")
@@ -80,7 +159,21 @@ def get_orders_client(otp_code: Optional[str] = None, debug: bool = False) -> Am
         otp_secret_key=otp_secret,
         io=io_handler,
         debug=debug,
+        domain=domain,
     )
+
+    # amazon-orders changes marketplace URLs but retains the US OpenID handle.
+    # Update instance copies only, including the Referer derived from the URL.
+    if domain == "amazon.co.uk":
+        constants = _session.config.constants
+        params = dict(constants.SIGN_IN_QUERY_PARAMS)
+        params["openid.assoc_handle"] = "gbflex"
+        constants.SIGN_IN_QUERY_PARAMS = params
+        headers = dict(constants.BASE_HEADERS)
+        headers["Referer"] = f"{constants.SIGN_IN_URL}?{urlencode(params)}"
+        constants.BASE_HEADERS = headers
+
+    _add_browser_auth_forms(_session)
 
     try:
         _session.login()
@@ -94,10 +187,12 @@ def get_orders_client(otp_code: Optional[str] = None, debug: bool = False) -> Am
         raise
 
     _orders_client = AmazonOrders(_session)
+    _session_domain = domain
     return _orders_client
 
 
 @mcp.tool()
+@amazon_worker_tool
 def amazon_login(otp_code: Optional[str] = None, debug: bool = False) -> str:
     """
     Login to Amazon. CALL THIS FIRST before using other amazon tools.
@@ -201,7 +296,7 @@ def _handle_auth_error(e: Exception) -> str:
             "ASK THE USER for their current 6-digit OTP code from their authenticator app, "
             "then call amazon_login with the otp_code parameter."
         )
-    if "AMAZON_USERNAME" in error_msg or "AMAZON_PASSWORD" in error_msg:
+    if any(setting in error_msg for setting in ("AMAZON_USERNAME", "AMAZON_PASSWORD", "AMAZON_DOMAIN")):
         return f"CONFIG_ERROR: {error_msg}"
     if "Authentication attempts exhausted" in error_msg:
         return (
@@ -212,6 +307,7 @@ def _handle_auth_error(e: Exception) -> str:
 
 
 @mcp.tool()
+@amazon_worker_tool
 def amazon_get_order_history(
     year: Optional[int] = None,
     time_filter: Optional[str] = None,
@@ -250,6 +346,7 @@ def amazon_get_order_history(
 
 
 @mcp.tool()
+@amazon_worker_tool
 def amazon_get_order(order_id: str) -> str:
     """
     Get details for a specific Amazon order. Requires amazon_login to be called first.
@@ -271,6 +368,7 @@ def amazon_get_order(order_id: str) -> str:
 
 
 @mcp.tool()
+@amazon_worker_tool
 def amazon_search_orders(
     search_term: str,
     year: Optional[int] = None,
@@ -319,8 +417,8 @@ def amazon_search_orders(
 
 
 def main():
-    """Run the MCP server."""
-    mcp.run()
+    """Run the MCP server over stdio, or HTTP when MCP_TRANSPORT=streamable-http."""
+    mcp.run(transport=os.environ.get("MCP_TRANSPORT", "stdio"))
 
 
 if __name__ == "__main__":
